@@ -1,0 +1,11 @@
+# Pinned to the exact rustc that produced the binary staged in
+# erofs/vendor/bin/hw/android.hardware.biometrics.face-service.example
+# (rustc 1.95.0, commit 59807616e). A rebuild with a different rustc
+# already differs in .text layout and embedded std source paths, so the
+# byte-identical reproducibility rule (TODO.md "Verify — reconstructed
+# HALs") only holds at this version. Bump this pin only together with
+# restaging the binary it ships.
+[toolchain]
+channel = "1.95.0"
+profile = "minimal"
+targets = ["aarch64-linux-android"]
