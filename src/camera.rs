@@ -258,6 +258,10 @@ pub struct CameraEngine {
     outputs: *mut ACaptureSessionOutputContainer,
     img_output: *mut ACaptureSessionOutput,
     target: *mut ACameraOutputTarget,
+    /// The app's preview surface, registered as a second camera output so the camera
+    /// pipeline draws the preview directly into it (the stock HAL's model).
+    preview_output: *mut ACaptureSessionOutput,
+    preview_target: *mut ACameraOutputTarget,
     window: *mut ANativeWindow,
     /// The reader's raw output handle, which the vendor camera2ndk expects.
     window_handle: *mut c_void,
@@ -268,6 +272,7 @@ pub struct CameraEngine {
 
     image_callback_ctx: *mut c_void,
     output_added: bool,
+    preview_added: bool,
 }
 
 unsafe impl Send for CameraEngine {}
@@ -284,6 +289,8 @@ impl CameraEngine {
             outputs: ptr::null_mut(),
             img_output: ptr::null_mut(),
             target: ptr::null_mut(),
+            preview_output: ptr::null_mut(),
+            preview_target: ptr::null_mut(),
             window: ptr::null_mut(),
             window_handle: ptr::null_mut(),
             device_callbacks: Box::new(ACameraDevice_StateCallbacks {
@@ -303,6 +310,7 @@ impl CameraEngine {
             }),
             image_callback_ctx: ptr::null_mut(),
             output_added: false,
+            preview_added: false,
         }
     }
 
@@ -341,7 +349,13 @@ impl CameraEngine {
         false
     }
 
-    pub fn start_capture<F>(&mut self, width: i32, height: i32, callback: F) -> bool
+    pub fn start_capture<F>(
+        &mut self,
+        width: i32,
+        height: i32,
+        preview_handle: *mut c_void,
+        callback: F,
+    ) -> bool
     where
         F: FnMut(*const u8, i32, i32, i32) + Send + 'static,
     {
@@ -414,6 +428,42 @@ impl CameraEngine {
             }
             self.output_added = true;
 
+            // The preview is a second camera output, not something the HAL draws: the stock
+            // HAL registers the app surface the same way and lets the camera pipeline write
+            // into it, so no frame is ever copied through this process.
+            if !preview_handle.is_null() {
+                let res = ACaptureSessionOutput_create(preview_handle, &mut self.preview_output);
+                if res != ACAMERA_OK || self.preview_output.is_null() {
+                    logging::error(&format!(
+                        "camera: preview session output create ret={}",
+                        res
+                    ));
+                    self.preview_output = ptr::null_mut();
+                } else {
+                    let res = ACaptureSessionOutputContainer_add(self.outputs, self.preview_output);
+                    if res != ACAMERA_OK {
+                        logging::error(&format!(
+                            "camera: preview output container add ret={}",
+                            res
+                        ));
+                        ACaptureSessionOutput_free(self.preview_output);
+                        self.preview_output = ptr::null_mut();
+                    } else {
+                        self.preview_added = true;
+                        let res = ACameraOutputTarget_create(preview_handle, &mut self.preview_target);
+                        if res != ACAMERA_OK || self.preview_target.is_null() {
+                            logging::error(&format!(
+                                "camera: preview output target create ret={}",
+                                res
+                            ));
+                            self.preview_target = ptr::null_mut();
+                        } else {
+                            logging::info("camera: preview surface attached as a camera output");
+                        }
+                    }
+                }
+            }
+
             let res = ACameraOutputTarget_create(self.window_handle, &mut self.target);
             if res != ACAMERA_OK {
                 logging::error(&format!("camera: output target create ret={}", res));
@@ -426,6 +476,12 @@ impl CameraEngine {
                 return false;
             }
             ACaptureRequest_addTarget(self.request, self.target);
+            if !self.preview_target.is_null() {
+                let res = ACaptureRequest_addTarget(self.request, self.preview_target);
+                if res != ACAMERA_OK {
+                    logging::error(&format!("camera: preview addTarget ret={}", res));
+                }
+            }
 
             let sess_status = ACameraDevice_createCaptureSession(
                 self.device,
@@ -482,12 +538,19 @@ impl CameraEngine {
             if !self.target.is_null() {
                 ACaptureRequest_addTarget(self.request, ptr::null_mut());
             }
+            if !self.preview_target.is_null() {
+                ACaptureRequest_addTarget(self.request, ptr::null_mut());
+            }
             ACaptureRequest_free(self.request);
             self.request = ptr::null_mut();
         }
         if !self.target.is_null() {
             ACameraOutputTarget_free(self.target);
             self.target = ptr::null_mut();
+        }
+        if !self.preview_target.is_null() {
+            ACameraOutputTarget_free(self.preview_target);
+            self.preview_target = ptr::null_mut();
         }
         if !self.outputs.is_null() {
             ACaptureSessionOutputContainer_free(self.outputs);
@@ -500,6 +563,13 @@ impl CameraEngine {
             self.img_output = ptr::null_mut();
         }
         self.output_added = false;
+        if !self.preview_output.is_null() {
+            if !self.preview_added {
+                ACaptureSessionOutput_free(self.preview_output);
+            }
+            self.preview_output = ptr::null_mut();
+        }
+        self.preview_added = false;
     }
 
     extern "C" fn on_disconnected(_context: *mut c_void, _device: *mut ACameraDevice) {

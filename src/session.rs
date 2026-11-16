@@ -6,6 +6,10 @@
 // per-frame st_auth_enroll / st_auth_unlock -> terminal callback).
 #![allow(non_snake_case, dead_code)]
 
+use std::ffi::c_void;
+use std::os::raw::c_int;
+use std::os::unix::io::AsRawFd;
+use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -28,7 +32,6 @@ use crate::bindings::android::hardware::common::NativeHandle::NativeHandle;
 use crate::camera::{CameraEngine, CAPTURE_HEIGHT, CAPTURE_WIDTH};
 use crate::logging::{self, get_prop};
 use crate::stface::{EnrollOutcome, StFace, CAMERA_CHOOSE_PATH};
-use crate::surface_bridge;
 
 /// The algorithm library is process-global; both sessions and the service entry
 /// point go through this one handle so st_auth_init runs exactly once.
@@ -117,27 +120,100 @@ fn close_camera() {
 }
 
 
-/// Extract the HAL token from the preview `NativeHandle`.
+/// The preview surface in the form the camera stack takes: a `native_handle_t` carrying
+/// duplicated descriptors plus the handle's ints.
 ///
-/// The framework packs the token into the handle's `ints`: the first int is
-/// the token length in bytes and the token bytes follow. The handle carries no
-/// file descriptors, so the token is the only payload.
-fn token_from_handle(handle: &NativeHandle) -> Vec<u8> {
-    if handle.ints.is_empty() {
-        return Vec::new();
+/// The stock HAL does exactly this — it never renders the preview itself, it passes the
+/// handle to `ACaptureSessionOutput_create` and the vendor camera2ndk resolves it into a
+/// preview window, so the camera pipeline draws the frames the user sees.
+struct PreviewHandle {
+    fds: Vec<c_int>,
+    ints: Vec<i32>,
+}
+
+impl PreviewHandle {
+    /// Duplicates the descriptors while the AIDL handle is still borrowed; the copies are
+    /// what travel to the capture thread.
+    fn from_aidl(handle: &NativeHandle) -> Option<Self> {
+        if handle.fds.is_empty() && handle.ints.is_empty() {
+            return None;
+        }
+        let mut fds = Vec::with_capacity(handle.fds.len());
+        for fd in &handle.fds {
+            let dup = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+            if dup >= 0 {
+                fds.push(dup);
+            }
+        }
+        if !handle.fds.is_empty() && fds.is_empty() {
+            logging::error("session: could not duplicate the preview descriptors");
+            return None;
+        }
+        logging::info(&format!(
+            "session: preview handle fd={} ints={}",
+            fds.len(),
+            handle.ints.len()
+        ));
+        Some(Self {
+            fds,
+            ints: handle.ints.clone(),
+        })
     }
-    let len = handle.ints[0] as usize;
-    let mut bytes = Vec::with_capacity(handle.ints.len() * 4);
-    for word in &handle.ints[1..] {
-        bytes.extend_from_slice(&word.to_le_bytes());
+
+    /// Lays the descriptors out as a `native_handle_t`. Ownership of the descriptors moves
+    /// into the handle and is released by [`PreviewHandle::release`].
+    fn install(&mut self) -> *mut c_void {
+        let fds = std::mem::take(&mut self.fds);
+        let n_fds = fds.len() as i32;
+        let n_ints = self.ints.len() as i32;
+        let bytes = 12 + (fds.len() + self.ints.len()) * 4;
+        unsafe {
+            let p = libc::malloc(bytes) as *mut i32;
+            if p.is_null() {
+                logging::error("session: could not allocate the preview native handle");
+                for fd in fds {
+                    libc::close(fd);
+                }
+                return ptr::null_mut();
+            }
+            *p = 12; // sizeof(native_handle_t)
+            *p.add(1) = n_fds;
+            *p.add(2) = n_ints;
+            for (i, fd) in fds.iter().enumerate() {
+                *p.add(3 + i) = *fd;
+            }
+            for (i, v) in self.ints.iter().enumerate() {
+                *p.add(3 + n_fds as usize + i) = *v;
+            }
+            p as *mut c_void
+        }
     }
-    bytes.truncate(len);
-    logging::info(&format!(
-        "session: preview token {} bytes from {} ints",
-        bytes.len(),
-        handle.ints.len()
-    ));
-    bytes
+
+    fn release(handle: *mut c_void) {
+        if handle.is_null() {
+            return;
+        }
+        unsafe {
+            let p = handle as *const i32;
+            let n_fds = (*p.add(1)).max(0);
+            for i in 0..n_fds as usize {
+                let fd = *p.add(3 + i);
+                if fd >= 0 {
+                    libc::close(fd);
+                }
+            }
+            libc::free(handle);
+        }
+    }
+}
+
+impl Drop for PreviewHandle {
+    fn drop(&mut self) {
+        // Only the descriptors that were never handed to the camera are still here.
+        for fd in std::mem::take(&mut self.fds) {
+            unsafe { libc::close(fd) };
+        }
+    }
 }
 
 pub struct CancellationSignal {
@@ -237,7 +313,7 @@ impl ISession for FaceSession {
             }
         };
 
-        let preview_token = _preview_surface.map(token_from_handle);
+        let mut preview = _preview_surface.and_then(PreviewHandle::from_aidl);
         let cb = self.callback.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         let completed = Arc::new(AtomicBool::new(false));
@@ -256,7 +332,13 @@ impl ISession for FaceSession {
             }
 
             close_camera();
-            surface_bridge::clear();
+
+            // The preview handle is installed before the camera opens so the capture session
+            // can register it as an output in the same pass.
+            let preview_handle = preview
+                .as_mut()
+                .map(|p| p.install())
+                .unwrap_or(ptr::null_mut());
 
             {
                 let guard = algo.lock().unwrap();
@@ -269,20 +351,10 @@ impl ISession for FaceSession {
                 logging::info(&format!("session: enroll set_faceid_image_number({}) ret={}", total, r));
             }
 
-            if let Some(ref token) = preview_token {
-                match surface_bridge::SurfaceBridge::create(token) {
-                    Some(bridge) => {
-                        logging::info("session: preview surface attached");
-                        surface_bridge::install(bridge);
-                    }
-                    None => logging::error("session: could not decode the preview surface token"),
-                }
-            }
-
             let mut cam = CameraEngine::new();
             if !cam.open(&camera_id()) {
                 logging::error("session: enroll could not open camera");
-                surface_bridge::clear();
+                PreviewHandle::release(preview_handle);
                 let _ = cb.onError(FaceError::TIMEOUT, 0);
                 return;
             }
@@ -299,15 +371,13 @@ impl ISession for FaceSession {
             let started = {
                 let mut lock = GLOBAL_CAMERA.lock().unwrap();
                 match lock.as_mut() {
-                    Some(c) => c.start_capture(CAPTURE_WIDTH, CAPTURE_HEIGHT, move |data, w, h, stride| {
+                    Some(c) => c.start_capture(CAPTURE_WIDTH, CAPTURE_HEIGHT, preview_handle, move |data, w, h, stride| {
                         if c_cb.load(Ordering::SeqCst) {
                             return;
                         }
                         let frame = unsafe {
                             std::slice::from_raw_parts(data, (w * h * 3 / 2) as usize)
                         };
-                        // Render every camera frame immediately without blocking on algorithm calls.
-                        surface_bridge::render_current(frame, w, h);
 
                         if let Ok(mut slot) = lf_cb.lock() {
                             *slot = Some((frame.to_vec(), w, h, stride));
@@ -321,7 +391,7 @@ impl ISession for FaceSession {
             if !started {
                 logging::error("session: enroll capture did not start");
                 close_camera();
-                surface_bridge::clear();
+                PreviewHandle::release(preview_handle);
                 let _ = cb.onError(FaceError::TIMEOUT, 0);
                 return;
             }
@@ -444,7 +514,7 @@ impl ISession for FaceSession {
 
             cancel_flag.store(true, Ordering::SeqCst);
             close_camera();
-            surface_bridge::clear();
+            PreviewHandle::release(preview_handle);
         });
 
         Ok(BnCancellationSignal::new_binder(CancellationSignal {
@@ -515,7 +585,7 @@ impl ISession for FaceSession {
             let started = {
                 let mut lock = GLOBAL_CAMERA.lock().unwrap();
                 match lock.as_mut() {
-                    Some(c) => c.start_capture(CAPTURE_WIDTH, CAPTURE_HEIGHT, move |data, w, h, stride| {
+                    Some(c) => c.start_capture(CAPTURE_WIDTH, CAPTURE_HEIGHT, ptr::null_mut(), move |data, w, h, stride| {
                         if c_cb.load(Ordering::SeqCst) {
                             return;
                         }
@@ -711,7 +781,6 @@ impl ISession for FaceSession {
         cancel_active_operation();
         let _session_guard = SESSION_LOCK.lock().unwrap();
         close_camera();
-        surface_bridge::clear();
         drop(_session_guard);
         self.callback.onSessionClosed()?;
         Ok(())

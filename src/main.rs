@@ -11,10 +11,10 @@
 mod bindings;
 mod camera;
 mod face;
+mod hidl_support;
 mod logging;
 mod session;
 mod stface;
-mod surface_bridge;
 
 use rsbinder::{hub, ProcessState};
 
@@ -31,7 +31,7 @@ fn main() {
     // Default driver + a thread pool sized for the camera callback path.
     ProcessState::init_default();
     ProcessState::start_thread_pool();
-    surface_bridge::init_hidl_thread_pool();
+    hidl_support::init_hidl_thread_pool();
 
     let service = FaceHal::new();
     let binder = BnFace::new_binder(service);
