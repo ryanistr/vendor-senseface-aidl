@@ -124,6 +124,10 @@ extern "C" {
         request: *mut ACaptureRequest,
         target: *mut ACameraOutputTarget,
     ) -> c_int;
+    fn ACaptureRequest_removeTarget(
+        request: *mut ACaptureRequest,
+        target: *const ACameraOutputTarget,
+    ) -> c_int;
     fn ACaptureRequest_free(request: *mut ACaptureRequest);
     fn AImageReader_new(
         width: i32,
@@ -209,12 +213,13 @@ fn dump_frame(nv21: &[u8]) {
 
 fn to_nv21(
     y: *const u8,
-    _y_stride: i32,
+    y_stride: i32,
     y_len: usize,
     u: *const u8,
     u_pixel_stride: i32,
-    _u_len: usize,
+    u_len: usize,
     v: *const u8,
+    v_len: usize,
     width: i32,
     height: i32,
 ) -> Option<Vec<u8>> {
@@ -223,14 +228,29 @@ fn to_nv21(
     }
     let w = width as usize;
     let h = height as usize;
+    let y_row_stride = (y_stride as usize).max(w);
     let ps = u_pixel_stride.max(1) as usize;
     let samples = (w * h) / 4;
+    let required_y = (h - 1) * y_row_stride + w;
+    let required_chroma = (samples.saturating_sub(1)) * ps + 1;
+    if y_len < required_y || u_len < required_chroma || v_len < required_chroma {
+        return None;
+    }
     let total_len = (w * h * 3) / 2;
     let mut out = vec![0u8; total_len];
 
     unsafe {
-        let copy_y = y_len.min(w * h);
-        std::ptr::copy_nonoverlapping(y, out.as_mut_ptr(), copy_y);
+        if y_row_stride == w {
+            std::ptr::copy_nonoverlapping(y, out.as_mut_ptr(), w * h);
+        } else {
+            for row in 0..h {
+                std::ptr::copy_nonoverlapping(
+                    y.add(row * y_row_stride),
+                    out.as_mut_ptr().add(row * w),
+                    w,
+                );
+            }
+        }
         let chroma = out.as_mut_ptr().add(w * h);
         for i in 0..samples {
             let src_off = i * ps;
@@ -396,6 +416,7 @@ impl CameraEngine {
             }
 
             if !self.image_callback_ctx.is_null() {
+                AImageReader_setImageListener(self.reader, ptr::null_mut());
                 drop(Arc::from_raw(
                     self.image_callback_ctx as *const CallbackCtx,
                 ));
@@ -536,10 +557,10 @@ impl CameraEngine {
         }
         if !self.request.is_null() {
             if !self.target.is_null() {
-                ACaptureRequest_addTarget(self.request, ptr::null_mut());
+                ACaptureRequest_removeTarget(self.request, self.target);
             }
             if !self.preview_target.is_null() {
-                ACaptureRequest_addTarget(self.request, ptr::null_mut());
+                ACaptureRequest_removeTarget(self.request, self.preview_target);
             }
             ACaptureRequest_free(self.request);
             self.request = ptr::null_mut();
@@ -607,8 +628,8 @@ impl CameraEngine {
                 }
                 let mut width = 0;
                 let mut height = 0;
-                AImage_getWidth(image, &mut width);
-                AImage_getHeight(image, &mut height);
+                let ok_dims = AImage_getWidth(image, &mut width) == AMEDIA_OK
+                    && AImage_getHeight(image, &mut height) == AMEDIA_OK;
 
                 // The algorithm library consumes NV21, not the Y plane. The stock
                 // HAL copies the Y plane and then interleaves the V and U planes
@@ -616,20 +637,28 @@ impl CameraEngine {
                 // 0x8634-0x86bc), so this does the same.
                 let mut y_data = ptr::null_mut();
                 let mut y_len = 0;
-                AImage_getPlaneData(image, 0, &mut y_data, &mut y_len);
                 let mut u_data = ptr::null_mut();
                 let mut u_len = 0;
-                AImage_getPlaneData(image, 1, &mut u_data, &mut u_len);
                 let mut v_data = ptr::null_mut();
                 let mut v_len = 0;
-                AImage_getPlaneData(image, 2, &mut v_data, &mut v_len);
-
                 let mut y_stride = 0;
-                AImage_getPlaneRowStride(image, 0, &mut y_stride);
                 let mut u_pixel = 0;
-                AImage_getPlanePixelStride(image, 1, &mut u_pixel);
 
-                let nv21 = if !y_data.is_null() && !u_data.is_null() && !v_data.is_null() {
+                let ok_planes = ok_dims
+                    && AImage_getPlaneData(image, 0, &mut y_data, &mut y_len) == AMEDIA_OK
+                    && AImage_getPlaneData(image, 1, &mut u_data, &mut u_len) == AMEDIA_OK
+                    && AImage_getPlaneData(image, 2, &mut v_data, &mut v_len) == AMEDIA_OK
+                    && AImage_getPlaneRowStride(image, 0, &mut y_stride) == AMEDIA_OK
+                    && AImage_getPlanePixelStride(image, 1, &mut u_pixel) == AMEDIA_OK;
+
+                let nv21 = if ok_planes
+                    && !y_data.is_null()
+                    && !u_data.is_null()
+                    && !v_data.is_null()
+                    && y_len > 0
+                    && u_len > 0
+                    && v_len > 0
+                {
                     to_nv21(
                         y_data,
                         y_stride,
@@ -638,6 +667,7 @@ impl CameraEngine {
                         u_pixel,
                         u_len as usize,
                         v_data,
+                        v_len as usize,
                         width,
                         height,
                     )

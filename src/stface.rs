@@ -497,7 +497,7 @@ impl StFace {
             let id = if face_id > 0 {
                 face_id
             } else {
-                let fid = self.get_face_id();
+                let fid = self.get_face_id_locked();
                 if fid > 0 { fid } else { 1 }
             };
             self.last_face_id
@@ -601,31 +601,8 @@ impl StFace {
         Err(r)
     }
 
-    /// Query the enrolled face ID using the stock logic (face_algorithm_get_faceid).
-    pub fn get_face_id(&self) -> i32 {
-        let _guard = ALGO_LOCK.lock().unwrap();
-        unsafe {
-            let buf = libc::malloc(TEMPLATE_INFO_SIZE);
-            if !buf.is_null() {
-                libc::memset(buf, 0, TEMPLATE_INFO_SIZE);
-                let mut holder = buf;
-                let r = st_auth_get_template_info(&mut holder as *mut *mut c_void as *mut c_void);
-                if r == ST_OK && !holder.is_null() {
-                    let id_ptr = *((holder as usize + 0x10) as *const *const i32);
-                    if !id_ptr.is_null() {
-                        let id = *id_ptr;
-                        if id > 0 {
-                            libc::free(holder);
-                            self.last_face_id.store(id, std::sync::atomic::Ordering::SeqCst);
-                            return id;
-                        }
-                    }
-                    libc::free(holder);
-                } else if !buf.is_null() {
-                    libc::free(buf);
-                }
-            }
-        }
+    /// Query the enrolled face ID without acquiring `ALGO_LOCK`.
+    fn get_face_id_locked(&self) -> i32 {
         let stored = self.last_face_id.load(std::sync::atomic::Ordering::SeqCst);
         if stored > 0 {
             return stored;
@@ -643,6 +620,12 @@ impl StFace {
             }
         }
         1
+    }
+
+    /// Query the enrolled face ID using the stock logic (face_algorithm_get_faceid).
+    pub fn get_face_id(&self) -> i32 {
+        let _guard = ALGO_LOCK.lock().unwrap();
+        self.get_face_id_locked()
     }
 
     pub fn has_enrolled_face(&self) -> bool {
