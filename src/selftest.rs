@@ -41,6 +41,11 @@ fn nv21_frame(width: i32, height: i32) -> Vec<u8> {
 
 fn main() {
     logging::init();
+    // Device-side diagnostic: never exercise the algorithm in production,
+    // even when invoked explicitly.
+    if !logging::verbose() {
+        return;
+    }
 
     let width = 640i32;
     let height = 480i32;

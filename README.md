@@ -90,7 +90,14 @@ if one does not.
 
 The build also produces `face-selftest`, which exercises the algorithm binding on its own,
 without a camera. It takes a directory of NV21 frames and runs them through the enroll
-path:
+path. It only runs when the shared debug gate is enabled; otherwise it exits without
+touching the algorithm. Enable the gate first:
+
+```bash
+adb shell setprop persist.sys.rianixia.debug 1
+# vendor alias wins when set:
+adb shell setprop persist.vendor.rianixia.debug 1
+```
 
 ```bash
 adb push target/aarch64-linux-android/release/face-selftest /data/local/tmp/facework/
@@ -125,8 +132,10 @@ Check that exactly one instance is alive with `pidof`, because the process name 
 truncated to 15 characters, and compare the md5 on the device with the local file.
 Restart the stock service when the test is over.
 
-Logs go to logcat under the tag `FaceHalHW`. The property `persist.sys.facehal.verbose=1`
-turns them on. Run `logcat -G 32M` first, because the default buffer wraps them away.
+Logs go to logcat under the tag `FaceHalHW`. They are off by default; set
+`persist.sys.rianixia.debug=1` (or `persist.vendor.rianixia.debug=1`) to turn them on.
+`0`, `false`, and unset all mean off. The vendor alias is checked first and wins.
+Run `logcat -G 32M` first, because the default buffer wraps them away.
 
 ### Drive an enrollment
 

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Once;
 
 static INIT: Once = Once::new();
-static VERBOSE: AtomicBool = AtomicBool::new(true);
+static VERBOSE: AtomicBool = AtomicBool::new(false);
 
 extern "C" {
     fn __android_log_print(prio: c_int, tag: *const c_char, fmt: *const c_char, ...) -> c_int;
@@ -40,8 +40,8 @@ pub fn get_prop(name: &[u8]) -> Option<String> {
 }
 
 /// Face HAL logging is opt-in: stock ships quiet, and a chatty vendor HAL that
-/// writes every frame is a battery complaint. `persist.sys.facehal.verbose=1`
-/// turns it on, mirroring how the stock HAL gates its own traces.
+/// writes every frame is a battery complaint. The shared rianixia debug gate
+/// turns it on.
 pub fn verbose() -> bool {
     VERBOSE.load(Ordering::Relaxed)
 }
@@ -99,6 +99,9 @@ static RSBINDER_LOGGER: RsbinderLogger = RsbinderLogger;
 
 #[allow(dead_code)]
 fn rsbinder_log(msg: &str) {
+    if !verbose() {
+        return;
+    }
     if let Ok(c) = std::ffi::CString::new(msg) {
         unsafe {
             __android_log_print(
@@ -113,6 +116,9 @@ fn rsbinder_log(msg: &str) {
 
 #[allow(dead_code)]
 pub fn init_rsbinder_logger() {
+    if !verbose() {
+        return;
+    }
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let _ = log::set_logger(&RSBINDER_LOGGER);
@@ -120,14 +126,14 @@ pub fn init_rsbinder_logger() {
     });
 }
 
-/// Initialize verbose logging flag from system property once at startup.
+/// Initialize the shared debug gate once at startup. Vendor alias wins.
 pub fn init() {
     INIT.call_once(|| {
-        let v = !matches!(
-            get_prop(b"persist.sys.facehal.verbose\0").as_deref(),
-            Some("0") | Some("false") | Some("n") | Some("off")
-        );
-        VERBOSE.store(v, Ordering::SeqCst);
+        let raw = get_prop(b"persist.vendor.rianixia.debug\0")
+            .or_else(|| get_prop(b"persist.sys.rianixia.debug\0"));
+        let enabled = raw.as_deref().map(str::trim)
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        VERBOSE.store(enabled, Ordering::SeqCst);
     });
 }
 
